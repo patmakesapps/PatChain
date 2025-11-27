@@ -1,6 +1,9 @@
 package core
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/gob"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,7 +38,6 @@ type BlockHeader struct {
 	Height        uint64    `json:"height"`
 	PrevBlockHash []byte    `json:"prevBlockHash"`
 	Timestamp     time.Time `json:"timestamp"`
-
 	// TODO: add merkle root, proposer address, etc.
 }
 
@@ -51,4 +53,71 @@ type Account struct {
 	Address Address `json:"address"`
 	Balance uint64  `json:"balance"`
 	Nonce   uint64  `json:"nonce"`
+}
+
+func init() {
+	// Register types for gob so encoding/decoding works consistently.
+	gob.Register(Transaction{})
+	gob.Register(Block{})
+	gob.Register(BlockHeader{})
+	gob.Register(Account{})
+}
+
+// NewGenesisBlock creates the first block in the chain.
+// Height = 0, no previous hash, and empty tx list for now.
+func NewGenesisBlock() *Block {
+	header := BlockHeader{
+		Height:        0,
+		PrevBlockHash: nil,
+		Timestamp:     time.Now().UTC(),
+	}
+
+	b := &Block{
+		Header:       header,
+		Transactions: nil,
+	}
+
+	b.Hash = HashBlock(b)
+	return b
+}
+
+// HashBlock computes a SHA-256 hash of the block header + minimal tx info.
+// This is not a PoW hash, just a unique fingerprint for v1.
+func HashBlock(b *Block) []byte {
+	var buf bytes.Buffer
+	enc := gob.NewEncoder(&buf)
+
+	// Encode header and basic tx info to derive the hash.
+	_ = enc.Encode(b.Header)
+	_ = enc.Encode(len(b.Transactions))
+
+	for _, tx := range b.Transactions {
+		_ = enc.Encode(tx.ID)
+		_ = enc.Encode(tx.From)
+		_ = enc.Encode(tx.To)
+		_ = enc.Encode(tx.Amount)
+		_ = enc.Encode(tx.Nonce)
+		_ = enc.Encode(tx.Timestamp)
+	}
+
+	sum := sha256.Sum256(buf.Bytes())
+	return sum[:]
+}
+
+// EncodeBlock serializes a block to bytes for storage in LevelDB.
+func EncodeBlock(b *Block) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(b); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// DecodeBlock deserializes a block from bytes read from LevelDB.
+func DecodeBlock(data []byte) (*Block, error) {
+	var b Block
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&b); err != nil {
+		return nil, err
+	}
+	return &b, nil
 }

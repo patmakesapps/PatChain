@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"log"
 	"os"
@@ -10,7 +11,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/patmakesapps/patchain/internal/core"
 	"github.com/patmakesapps/patchain/internal/storage"
+)
+
+// Simple key prefixes for LevelDB.
+const (
+	keyHead        = "chain:head" // stores current head height as uint64
+	keyPrefixBlock = "block:"     // block:<height> => encoded block
 )
 
 // Config holds node configuration options.
@@ -49,16 +57,31 @@ func NewNode(cfg Config) (*Node, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	return &Node{
+	n := &Node{
 		cfg:     cfg,
 		kvStore: kv,
 		ctx:     ctx,
 		cancel:  cancel,
-	}, nil
+	}
+
+	// Ensure we have a genesis block if this is a fresh database.
+	if err := n.ensureGenesis(); err != nil {
+		_ = kv.Close()
+		return nil, fmt.Errorf("failed to ensure genesis block: %w", err)
+	}
+
+	return n, nil
 }
 
 // Start launches the node's main routines.
 func (n *Node) Start() error {
+	head, err := n.getHeadHeight()
+	if err != nil {
+		log.Printf("[node] could not read head height (this should not happen often): %v", err)
+	} else {
+		log.Printf("[node] chain head at height %d", head)
+	}
+
 	log.Printf("[node] starting PatChain node '%s' with data dir: %s", n.cfg.NodeName, n.cfg.DataDir)
 
 	// For now, we only simulate some background work and wait for shutdown.
@@ -114,4 +137,85 @@ func (n *Node) RunBlocking() error {
 	log.Printf("[node] received signal: %s", sig.String())
 
 	return n.Stop()
+}
+
+// ───────────────────────────────────────────────────────────────
+// Chain management helpers
+// ───────────────────────────────────────────────────────────────
+
+// ensureGenesis checks if a head exists; if not, it creates and stores the
+// genesis block at height 0 and sets the head to 0.
+func (n *Node) ensureGenesis() error {
+	_, err := n.kvStore.Get([]byte(keyHead))
+	if err == nil {
+		// Head exists, so we assume chain already initialized.
+		log.Println("[node] existing chain found (head key present)")
+		return nil
+	}
+
+	log.Println("[node] no existing chain found; creating genesis block")
+
+	genesis := core.NewGenesisBlock()
+	if err := n.storeBlock(genesis); err != nil {
+		return fmt.Errorf("failed to store genesis block: %w", err)
+	}
+	if err := n.setHeadHeight(genesis.Header.Height); err != nil {
+		return fmt.Errorf("failed to set head height for genesis: %w", err)
+	}
+
+	log.Printf("[node] genesis block created at height %d", genesis.Header.Height)
+	return nil
+}
+
+// storeBlock encodes and stores a block keyed by its height.
+func (n *Node) storeBlock(b *core.Block) error {
+	data, err := core.EncodeBlock(b)
+	if err != nil {
+		return fmt.Errorf("failed to encode block: %w", err)
+	}
+	key := blockKey(b.Header.Height)
+	if err := n.kvStore.Put(key, data); err != nil {
+		return fmt.Errorf("failed to store block at height %d: %w", b.Header.Height, err)
+	}
+	return nil
+}
+
+// loadBlock retrieves and decodes a block by its height.
+func (n *Node) loadBlock(height uint64) (*core.Block, error) {
+	key := blockKey(height)
+	data, err := n.kvStore.Get(key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get block at height %d: %w", height, err)
+	}
+	b, err := core.DecodeBlock(data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode block at height %d: %w", height, err)
+	}
+	return b, nil
+}
+
+// setHeadHeight stores the current head height in LevelDB.
+func (n *Node) setHeadHeight(h uint64) error {
+	buf := make([]byte, 8)
+	binary.BigEndian.PutUint64(buf, h)
+	return n.kvStore.Put([]byte(keyHead), buf)
+}
+
+// getHeadHeight reads the current head height from LevelDB.
+func (n *Node) getHeadHeight() (uint64, error) {
+	data, err := n.kvStore.Get([]byte(keyHead))
+	if err != nil {
+		return 0, err
+	}
+	if len(data) != 8 {
+		return 0, fmt.Errorf("invalid head height data length: %d", len(data))
+	}
+	return binary.BigEndian.Uint64(data), nil
+}
+
+// blockKey builds the LevelDB key for a given block height.
+func blockKey(height uint64) []byte {
+	buf := make([]byte, 8)
+	binary.BigEndian.PutUint64(buf, height)
+	return append([]byte(keyPrefixBlock), buf...)
 }
