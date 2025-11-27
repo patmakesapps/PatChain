@@ -121,3 +121,21 @@ func DecodeBlock(data []byte) (*Block, error) {
 	}
 	return &b, nil
 }
+
+// EncodeAccount serializes an account to bytes for storage in LevelDB.
+func EncodeAccount(a *Account) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(a); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// DecodeAccount deserializes an account from bytes read from LevelDB.
+func DecodeAccount(data []byte) (*Account, error) {
+	var a Account
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&a); err != nil {
+		return nil, err
+	}
+	return &a, nil
+}

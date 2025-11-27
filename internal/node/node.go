@@ -8,8 +8,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/patmakesapps/patchain/internal/core"
 	"github.com/patmakesapps/patchain/internal/storage"
@@ -17,8 +20,22 @@ import (
 
 // Simple key prefixes for LevelDB.
 const (
-	keyHead        = "chain:head" // stores current head height as uint64
-	keyPrefixBlock = "block:"     // block:<height> => encoded block
+	keyHead          = "chain:head" // stores current head height as uint64
+	keyPrefixBlock   = "block:"     // block:<height> => encoded block
+	keyPrefixAccount = "account:"   // account:<address> => encoded account
+)
+
+// Dev mining interval – how often we append a new block in dev mode.
+const devMiningInterval = 10 * time.Second
+
+// Dev tx generator interval – how often we create a sample tx.
+const devTxInterval = 15 * time.Second
+
+// Some hard-coded dev addresses so we can see balances move.
+const (
+	devFaucetAddr core.Address = "pat:faucet"
+	devAliceAddr  core.Address = "pat:alice"
+	devBobAddr    core.Address = "pat:bob"
 )
 
 // Config holds node configuration options.
@@ -36,6 +53,10 @@ type Node struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// In-memory transaction pool (very naive).
+	txPoolMu sync.Mutex
+	txPool   []core.Transaction
 }
 
 // NewNode constructs a new Node instance with the given configuration.
@@ -62,6 +83,7 @@ func NewNode(cfg Config) (*Node, error) {
 		kvStore: kv,
 		ctx:     ctx,
 		cancel:  cancel,
+		txPool:  make([]core.Transaction, 0),
 	}
 
 	// Ensure we have a genesis block if this is a fresh database.
@@ -84,12 +106,14 @@ func (n *Node) Start() error {
 
 	log.Printf("[node] starting PatChain node '%s' with data dir: %s", n.cfg.NodeName, n.cfg.DataDir)
 
-	// For now, we only simulate some background work and wait for shutdown.
-	// Later, we will:
-	//   - start P2P server
-	//   - start block proposer / validator
-	//   - start HTTP API
+	// Background event loop (simple heartbeat for now).
 	go n.runEventLoop()
+
+	// Dev miner: periodically appends new blocks to the chain.
+	go n.runDevMiner()
+
+	// Dev tx generator: periodically adds sample txs to the pool so balances move.
+	go n.runDevTxGenerator()
 
 	return nil
 }
@@ -108,6 +132,216 @@ func (n *Node) runEventLoop() {
 			log.Println("[node] heartbeat: node is alive")
 		}
 	}
+}
+
+// runDevMiner is a very simple "developer miner" that just keeps appending
+// blocks every devMiningInterval. It pulls txs from the local tx pool and
+// applies them to account state.
+func (n *Node) runDevMiner() {
+	ticker := time.NewTicker(devMiningInterval)
+	defer ticker.Stop()
+
+	log.Printf("[miner] dev miner started (interval: %s)", devMiningInterval)
+
+	for {
+		select {
+		case <-n.ctx.Done():
+			log.Println("[miner] dev miner stopping (context cancelled)")
+			return
+
+		case <-ticker.C:
+			if err := n.mineDevBlock(); err != nil {
+				log.Printf("[miner] failed to mine dev block: %v", err)
+			}
+		}
+	}
+}
+
+// runDevTxGenerator is a small dev-only loop that periodically creates a
+// transaction from a "faucet" to Alice or Bob so we can see balances change.
+func (n *Node) runDevTxGenerator() {
+	ticker := time.NewTicker(devTxInterval)
+	defer ticker.Stop()
+
+	log.Printf("[txgen] dev tx generator started (interval: %s)", devTxInterval)
+
+	// Alternate between Alice and Bob.
+	sendToAlice := true
+
+	for {
+		select {
+		case <-n.ctx.Done():
+			log.Println("[txgen] dev tx generator stopping (context cancelled)")
+			return
+
+		case <-ticker.C:
+			to := devBobAddr
+			if sendToAlice {
+				to = devAliceAddr
+			}
+			sendToAlice = !sendToAlice
+
+			// Ensure faucet has a big balance.
+			faucetAcc, err := n.loadAccount(devFaucetAddr)
+			if err != nil {
+				log.Printf("[txgen] failed to load faucet account: %v", err)
+				continue
+			}
+			if faucetAcc.Balance == 0 {
+				faucetAcc.Balance = 1_000_000_000
+				if err := n.storeAccount(faucetAcc); err != nil {
+					log.Printf("[txgen] failed to store faucet account: %v", err)
+					continue
+				}
+				log.Printf("[txgen] initialized faucet balance to %d", faucetAcc.Balance)
+			}
+
+			// Build a simple tx: faucet -> Alice/Bob, fixed amount.
+			amount := uint64(100)
+			if faucetAcc.Balance < amount {
+				log.Printf("[txgen] faucet balance too low (%d), skipping tx", faucetAcc.Balance)
+				continue
+			}
+
+			tx := core.Transaction{
+				ID:        uuid.New(),
+				From:      devFaucetAddr,
+				To:        to,
+				Amount:    amount,
+				Nonce:     faucetAcc.Nonce + 1,
+				Timestamp: time.Now().UTC(),
+			}
+
+			n.AddTx(tx)
+			log.Printf("[txgen] queued dev tx %s -> %s amount=%d nonce=%d",
+				tx.From, tx.To, tx.Amount, tx.Nonce)
+		}
+	}
+}
+
+// AddTx adds a transaction to the local tx pool (very naive, no validation here).
+func (n *Node) AddTx(tx core.Transaction) {
+	n.txPoolMu.Lock()
+	defer n.txPoolMu.Unlock()
+	n.txPool = append(n.txPool, tx)
+}
+
+// drainTxPool retrieves up to max transactions from the pool and removes them.
+func (n *Node) drainTxPool(max int) []core.Transaction {
+	n.txPoolMu.Lock()
+	defer n.txPoolMu.Unlock()
+
+	if len(n.txPool) == 0 {
+		return nil
+	}
+
+	if max <= 0 || max >= len(n.txPool) {
+		txs := n.txPool
+		n.txPool = nil
+		return txs
+	}
+
+	txs := n.txPool[:max]
+	n.txPool = n.txPool[max:]
+	return txs
+}
+
+// mineDevBlock creates a new block that extends the current head and stores it.
+// It pulls txs from the pool and applies them to account state.
+func (n *Node) mineDevBlock() error {
+	// Read current head.
+	headHeight, err := n.getHeadHeight()
+	if err != nil {
+		return fmt.Errorf("could not read head height: %w", err)
+	}
+
+	// Load the head block so we can reference its hash.
+	headBlock, err := n.loadBlock(headHeight)
+	if err != nil {
+		return fmt.Errorf("could not load head block (height %d): %w", headHeight, err)
+	}
+
+	// Pull some txs from the pool for this block.
+	txs := n.drainTxPool(1000)
+
+	// Build new block header.
+	header := core.BlockHeader{
+		Height:        headHeight + 1,
+		PrevBlockHash: headBlock.Hash,
+		Timestamp:     time.Now().UTC(),
+	}
+
+	b := &core.Block{
+		Header:       header,
+		Transactions: txs,
+	}
+
+	// Compute hash.
+	b.Hash = core.HashBlock(b)
+
+	// Apply txs to account state before persisting block.
+	if err := n.applyBlockTxs(txs); err != nil {
+		return fmt.Errorf("failed to apply block txs: %w", err)
+	}
+
+	// Store the new block and update head.
+	if err := n.storeBlock(b); err != nil {
+		return fmt.Errorf("failed to store new block at height %d: %w", b.Header.Height, err)
+	}
+	if err := n.setHeadHeight(b.Header.Height); err != nil {
+		return fmt.Errorf("failed to update head height to %d: %w", b.Header.Height, err)
+	}
+
+	log.Printf("[miner] mined new dev block at height %d (txs=%d)", b.Header.Height, len(txs))
+	return nil
+}
+
+// applyBlockTxs applies a list of transactions to the account state (very naive).
+func (n *Node) applyBlockTxs(txs []core.Transaction) error {
+	for _, tx := range txs {
+		// Load accounts.
+		fromAcc, err := n.loadAccount(tx.From)
+		if err != nil {
+			return fmt.Errorf("failed to load sender account %s: %w", tx.From, err)
+		}
+		toAcc, err := n.loadAccount(tx.To)
+		if err != nil {
+			return fmt.Errorf("failed to load receiver account %s: %w", tx.To, err)
+		}
+
+		// Basic nonce check (very naive).
+		expectedNonce := fromAcc.Nonce + 1
+		if tx.Nonce != expectedNonce {
+			log.Printf("[state] tx nonce mismatch for %s: got %d, expected %d (skipping tx)",
+				tx.From, tx.Nonce, expectedNonce)
+			continue
+		}
+
+		// Basic balance check.
+		if fromAcc.Balance < tx.Amount {
+			log.Printf("[state] insufficient balance for %s: have %d, need %d (skipping tx)",
+				tx.From, fromAcc.Balance, tx.Amount)
+			continue
+		}
+
+		// Apply transfer.
+		fromAcc.Balance -= tx.Amount
+		fromAcc.Nonce++
+		toAcc.Balance += tx.Amount
+
+		// Persist accounts.
+		if err := n.storeAccount(fromAcc); err != nil {
+			return fmt.Errorf("failed to store sender account %s: %w", tx.From, err)
+		}
+		if err := n.storeAccount(toAcc); err != nil {
+			return fmt.Errorf("failed to store receiver account %s: %w", tx.To, err)
+		}
+
+		log.Printf("[state] applied tx %s -> %s amount=%d newFromBal=%d newToBal=%d",
+			tx.From, tx.To, tx.Amount, fromAcc.Balance, toAcc.Balance)
+	}
+
+	return nil
 }
 
 // Stop gracefully shuts down the node and closes resources.
@@ -218,4 +452,42 @@ func blockKey(height uint64) []byte {
 	buf := make([]byte, 8)
 	binary.BigEndian.PutUint64(buf, height)
 	return append([]byte(keyPrefixBlock), buf...)
+}
+
+// accountKey builds the LevelDB key for a given account address.
+func accountKey(addr core.Address) []byte {
+	return append([]byte(keyPrefixAccount), []byte(addr)...)
+}
+
+// loadAccount loads an account from LevelDB. If it doesn't exist, returns
+// a zeroed account with the given address.
+func (n *Node) loadAccount(addr core.Address) (*core.Account, error) {
+	key := accountKey(addr)
+	data, err := n.kvStore.Get(key)
+	if err != nil {
+		// Treat "not found" (or any error for now) as a zeroed account (dev-friendly).
+		return &core.Account{
+			Address: addr,
+			Balance: 0,
+			Nonce:   0,
+		}, nil
+	}
+	acc, err := core.DecodeAccount(data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode account %s: %w", addr, err)
+	}
+	return acc, nil
+}
+
+// storeAccount persists an account to LevelDB.
+func (n *Node) storeAccount(acc *core.Account) error {
+	data, err := core.EncodeAccount(acc)
+	if err != nil {
+		return fmt.Errorf("failed to encode account %s: %w", acc.Address, err)
+	}
+	key := accountKey(acc.Address)
+	if err := n.kvStore.Put(key, data); err != nil {
+		return fmt.Errorf("failed to store account %s: %w", acc.Address, err)
+	}
+	return nil
 }
