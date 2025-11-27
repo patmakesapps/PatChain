@@ -1,0 +1,12 @@
+# Build outputs
+/bin/
+/*.exe
+
+# Editor / OS noise
+.vscode/
+.DS_Store
+
+# Blockchain data (LevelDB databases, etc.)
+/data/
+*.db
+LOCK
