@@ -3,11 +3,14 @@ package node
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -114,6 +117,9 @@ func (n *Node) Start() error {
 
 	// Dev tx generator: periodically adds sample txs to the pool so balances move.
 	go n.runDevTxGenerator()
+
+	// HTTP API: expose head / account / dev tx endpoints.
+	go n.runHTTP()
 
 	return nil
 }
@@ -342,6 +348,133 @@ func (n *Node) applyBlockTxs(txs []core.Transaction) error {
 	}
 
 	return nil
+}
+
+// runHTTP starts a simple HTTP server exposing a minimal API.
+func (n *Node) runHTTP() {
+	mux := http.NewServeMux()
+
+	// GET /head  -> {"height": <uint64>}
+	mux.HandleFunc("/head", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		h, err := n.getHeadHeight()
+		if err != nil {
+			http.Error(w, fmt.Sprintf("failed to read head: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		resp := map[string]any{"height": h}
+		writeJSON(w, http.StatusOK, resp)
+	})
+
+	// GET /account/{addr} -> {"address": "...", "balance": ..., "nonce": ...}
+	mux.HandleFunc("/account/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		// crude path parsing: /account/<address>
+		path := strings.TrimPrefix(r.URL.Path, "/account/")
+		if path == "" {
+			http.Error(w, "missing address", http.StatusBadRequest)
+			return
+		}
+
+		addr := core.Address(path)
+		acc, err := n.loadAccount(addr)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("failed to load account: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		writeJSON(w, http.StatusOK, acc)
+	})
+
+	// POST /tx/dev  -> enqueue a simple dev tx (no signature) from JSON body.
+	type devTxRequest struct {
+		From   string `json:"from"`
+		To     string `json:"to"`
+		Amount uint64 `json:"amount"`
+	}
+
+	mux.HandleFunc("/tx/dev", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req devTxRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid JSON body", http.StatusBadRequest)
+			return
+		}
+		if req.From == "" || req.To == "" || req.Amount == 0 {
+			http.Error(w, "from, to, and amount are required", http.StatusBadRequest)
+			return
+		}
+
+		fromAddr := core.Address(req.From)
+		toAddr := core.Address(req.To)
+
+		fromAcc, err := n.loadAccount(fromAddr)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("failed to load sender account: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		// Build tx (no signature yet).
+		tx := core.Transaction{
+			ID:        uuid.New(),
+			From:      fromAddr,
+			To:        toAddr,
+			Amount:    req.Amount,
+			Nonce:     fromAcc.Nonce + 1,
+			Timestamp: time.Now().UTC(),
+		}
+
+		n.AddTx(tx)
+
+		resp := map[string]any{
+			"status": "queued",
+			"txId":   tx.ID.String(),
+		}
+		writeJSON(w, http.StatusAccepted, resp)
+	})
+
+	server := &http.Server{
+		Addr:    n.cfg.HTTPAddr,
+		Handler: mux,
+	}
+
+	// Graceful shutdown when node context is cancelled.
+	go func() {
+		<-n.ctx.Done()
+		log.Println("[http] shutting down HTTP server...")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			log.Printf("[http] error during HTTP shutdown: %v", err)
+		}
+	}()
+
+	log.Printf("[http] listening on %s", n.cfg.HTTPAddr)
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("[http] server error: %v", err)
+	}
+}
+
+// writeJSON is a tiny helper for JSON responses.
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("[http] failed to write JSON response: %v", err)
+	}
 }
 
 // Stop gracefully shuts down the node and closes resources.
